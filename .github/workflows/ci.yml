@@ -1,0 +1,132 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    env:
+      PYTHONHASHSEED: "0"
+      VOICE_LAYER_OFFLINE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pinned test dependencies
+        run: |
+          python -m pip install \
+            pytest==9.2.0 \
+            iniconfig==2.3.1 \
+            packaging==26.3 \
+            pluggy==1.7.0 \
+            Pygments==2.21.0
+      - name: Compile public tree
+        run: python -m compileall -q src examples tests
+      - name: Run full offline pytest suite
+        run: python -m pytest -q
+      - name: Run offline selftest
+        run: PYTHONPATH=src python -m voice_layer selftest
+      - name: Run offline CLI paths
+        run: |
+          PYTHONPATH=src python -m voice_layer doctor --json
+          PYTHONPATH=src python -m voice_layer run --text "ci synthetic" --offline --no-playback
+          PYTHONPATH=src python -m voice_layer run --mic --no-playback
+      - name: Build and scan real public staging and wheel
+        run: |
+          python - <<'PY'
+          import ast
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          root = Path('.')
+          allowed_files = {
+              Path('pyproject.toml'),
+              Path('README.md'),
+              Path('LICENSE'),
+              Path('.gitignore'),
+          }
+          allowed_dirs = (Path('.github/workflows'), Path('src'), Path('tests'), Path('examples'))
+          files = set(allowed_files)
+          for directory in allowed_dirs:
+              files.update(
+                  path for path in directory.rglob('*')
+                  if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc'
+              )
+
+          staging_parent = Path(tempfile.mkdtemp(prefix='voice-layer-public-'))
+          staging = staging_parent / 'public'
+          for path in sorted(files):
+              target = staging / path
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, target)
+          staged_files = {path.relative_to(staging) for path in staging.rglob('*') if path.is_file()}
+          assert staged_files == files, (sorted(staged_files), sorted(files))
+
+          forbidden_names = {
+              'harness-plan.md', 'acceptance', 'wp1', 'wp2', 'wp3', 'wp4',
+              '.env', 'external-venv', 'private',
+          }
+          private = re.compile(
+              r'(?i)('
+              + re.escape(chr(47) + 'Users' + chr(47))
+              + '|'
+              + re.escape(chr(47) + 'Volumes' + chr(47))
+              + r'|[A-Za-z]:\\Users\\|BEGIN [A-Z ]*PRIVATE KEY)'
+          )
+          secret_assignment = re.compile(
+              r'''(?i)(password|api_key|secret|token)\s*=\s*["'][^"']{8,}["']'''
+          )
+          text_suffixes = {'.py', '.md', '.toml', '.yml', '.yaml', '.txt'}
+
+          def scan_text(path, text):
+              assert not any(part in forbidden_names for part in path.parts), path
+              assert not private.search(text), path
+              assert not secret_assignment.search(text), path
+
+          for path in sorted(staged_files):
+              if path.suffix in text_suffixes:
+                  scan_text(path, (staging / path).read_text(encoding='utf-8'))
+          for path in sorted(p for p in staged_files if p.suffix == '.py' and str(p).startswith('src/')):
+              tree = ast.parse((staging / path).read_text(encoding='utf-8'))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      names = [alias.name.split('.')[0] for alias in node.names]
+                  elif isinstance(node, ast.ImportFrom):
+                      names = [node.module.split('.')[0]] if node.module else []
+                  else:
+                      continue
+                  assert not set(names) & {'hermes', 'mlx', 'openai'}, (path, names)
+
+          wheel_dir = staging_parent / 'wheel'
+          subprocess.run(
+              [sys.executable, '-m', 'pip', 'wheel', '--no-deps', '--no-build-isolation', '.', '-w', str(wheel_dir)],
+              check=True,
+          )
+          wheels = sorted(wheel_dir.glob('*.whl'))
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as archive:
+              names = set(archive.namelist())
+              assert names
+              assert not any(any(token in name for token in forbidden_names) for name in names)
+              for name in sorted(names):
+                  if Path(name).suffix in text_suffixes:
+                      scan_text(Path(name), archive.read(name).decode('utf-8'))
+              assert not any(name.startswith(('harness-plan', 'acceptance/', 'wp')) for name in names)
+              wheel_entries = len(names)
+
+          print(f'public_staging_files={len(staged_files)} privacy_hits=0 production_import_hits=0')
+          print(f'wheel={wheels[0].name} wheel_entries={wheel_entries} wheel_forbidden_name_hits=0 wheel_private_content_hits=0')
+          print('public_staging_and_wheel_scan=passed')
+          PY
